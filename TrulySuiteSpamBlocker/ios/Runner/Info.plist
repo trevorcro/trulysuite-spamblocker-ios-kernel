@@ -14,6 +14,12 @@
 	<string>The microphone lets you test the transcriber with your own voice.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Speech recognition writes your voicemails down on this phone.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Lets you take a photo, such as one for your profile.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Lets you pick a photo from your library, such as one for your profile.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Saves photos you choose to keep to your library.</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

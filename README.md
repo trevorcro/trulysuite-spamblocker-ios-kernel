@@ -1,7 +1,7 @@
-# Spam Shield â€” iOS build repository
+# Spam Shield — iOS build repository
 
 This repository exists solely to build the Spam Shield iOS application on a
-hosted macOS build service. It is not an open-source project.
+hosted build service. It is not an open-source project.
 
 All rights reserved. See [LICENSE.txt](LICENSE.txt). No right to use,
 copy, modify, or distribute this code is granted. Do not fork, clone, or
