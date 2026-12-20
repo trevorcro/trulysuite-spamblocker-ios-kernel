@@ -124,8 +124,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The same base as the iPhone's (a kernel repo passes 3000).
       - name: Build number
-        run: echo "BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+        env:
+          BASE: ${{ inputs.build_base }}
+        run: echo "BUILD_NUMBER=$((BASE + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
 
       - name: Newest Xcode
         run: |
@@ -139,9 +142,30 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Packages
+      # A kernel repo (2026-12-20, the user: "add macOS builds using the same
+      # technique as windows and linux"): the Mac's OWN kernel,
+      # kernel/macos.dill.gz.enc (compiled for darwin on the PC; never the
+      # iPhone's), opened and Flutter patched to use it, TRULY_OBFUSCATE set
+      # (use_kernel.sh). No such kernel: a source build.
+      - name: Prebuilt kernel
+        env:
+          TRULY_KERNEL_KEY: ${{ secrets.TRULY_KERNEL_KEY }}
         run: |
-          flutter config --enable-swift-package-manager
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/use_kernel.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/use_kernel.sh" macos.dill.gz.enc
+          else
+            echo "Source build"
+          fi
+
+      - name: Packages
+        env:
+          SPM: ${{ inputs.spm }}
+        run: |
+          if [ "$SPM" = "off" ]; then
+            flutter config --no-enable-swift-package-manager
+          else
+            flutter config --enable-swift-package-manager
+          fi
           flutter pub get
 
       # Files' tests for the bugs found making it (the user asked,
@@ -162,16 +186,37 @@ jobs:
           if [ -z "$KEY" ]; then echo "No ASC_KEY_P8_BASE64 secret"; exit 1; fi
           echo "$KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
 
-      # Writes Generated.xcconfig (version, build number) and the Podfile,
-      # whose platform is set to the project's macOS 12.
+      # The one saved Apple Development certificate, as the iPhone job
+      # (2026-12-20): Xcode signs with it and makes no new one (Apple's limit).
+      - name: Saved development certificate
+        env:
+          P12: ${{ secrets.IOS_DEV_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DEV_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "No IOS_DEV_P12_BASE64 secret: Xcode makes its own."; exit 0; fi
+          KC="$RUNNER_TEMP/truly.keychain-db"
+          KCP=$(openssl rand -hex 16)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/dev.p12"
+          security create-keychain -p "$KCP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCP" "$KC"
+          security import "$RUNNER_TEMP/dev.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCP" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/dev.p12"
+
+      # Writes Generated.xcconfig (version, build number, a kernel build's
+      # obfuscation) and the Podfile, whose platform is set to macOS 12.
       - name: Configure
         run: |
-          flutter build macos --config-only --release --build-number=$BUILD_NUMBER || true
+          flutter build macos --config-only --release --no-tree-shake-icons $TRULY_OBFUSCATE \
+            --build-number=$BUILD_NUMBER || true
           if [ -f macos/Podfile ]; then
             sed -i '' "s/^platform :osx.*/platform :osx, '12.0'/" macos/Podfile
             (cd macos && pod install --repo-update)
           fi
-          flutter build macos --config-only --release --build-number=$BUILD_NUMBER
+          flutter build macos --config-only --release --no-tree-shake-icons $TRULY_OBFUSCATE \
+            --build-number=$BUILD_NUMBER
 
       # ------------------------------------------------- the download
       - name: Archive (download, not sandboxed)
@@ -223,6 +268,25 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/out"
           ditto -c -k --keepParent "$APP" "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.zip"
 
+      # The notarized download published on trulysuite.com (2026-12-20, as
+      # every GitHub build since 2026-12-18, build rule 16): upload_build.sh,
+      # platform macos; /downloads/TrulySuite-<Name>-macOS.zip serves it.
+      # The App Store .pkg never is.
+      - name: Mac download on trulysuite.com
+        if: ${{ inputs.mac_direct && inputs.short != '' }}
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          NAME: ${{ inputs.name }}
+          SHORT: ${{ inputs.short }}
+          BUILD_UPLOAD_TOKEN: ${{ secrets.BUILD_UPLOAD_TOKEN }}
+          BUILD_UPLOAD_URL: ${{ secrets.BUILD_UPLOAD_URL }}
+          BUILD_PUBLISH: ${{ inputs.publish }}
+        run: |
+          PUB="$RUNNER_TEMP/publish-mac"; rm -rf "$PUB"; mkdir -p "$PUB"
+          cp "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.zip" "$PUB/"
+          bash "$GITHUB_WORKSPACE/.github/scripts/upload_build.sh" "$PUB" "$SHORT" macos "${{ github.run_id }}" "$BUILD_NUMBER"
+
       # ------------------------------------------- the Mac App Store
       - name: Archive (Mac App Store, sandboxed)
         if: ${{ inputs.mac_store }}
@@ -272,7 +336,24 @@ jobs:
 
       - name: Forget the key
         if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/dev.p12"
+          security delete-keychain "$RUNNER_TEMP/truly.keychain-db" 2>/dev/null || true
+
+      # As the iPhone job: the obfuscation mapping, then every upload sealed
+      # (seal.sh; a private repo has no key and leaves them as they are).
+      - name: Seal the uploads
+        if: ${{ always() }}
+        env:
+          TRULY_KERNEL_KEY: ${{ secrets.TRULY_KERNEL_KEY }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          if [ -d "$RUNNER_TEMP/debug-info" ] && [ -n "$(ls -A "$RUNNER_TEMP/debug-info" 2>/dev/null)" ]; then
+            cp -R "$RUNNER_TEMP/debug-info" "$GITHUB_WORKSPACE/out/debug-info"
+          fi
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/seal.sh" ]; then
+            bash "$GITHUB_WORKSPACE/.github/scripts/seal.sh" "$GITHUB_WORKSPACE/out"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -280,7 +361,7 @@ jobs:
           name: apple-mac
           path: out/*
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 1
 
   iphone:
     if: ${{ inputs.iphone }}
