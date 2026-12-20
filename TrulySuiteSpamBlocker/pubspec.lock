@@ -1356,6 +1356,13 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
+  truly_person_rules:
+    dependency: "direct main"
+    description:
+      path: "../packages/truly_person_rules"
+      relative: true
+    source: path
+    version: "0.1.0"
   truly_profile:
     dependency: "direct main"
     description:
