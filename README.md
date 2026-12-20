@@ -1,6 +1,6 @@
-# Spam Shield — iOS build repository
+# Spam Shield and Voicemail — iOS build repository
 
-This repository exists solely to build the Spam Shield iOS application on a
+This repository exists solely to build the Spam Shield and Voicemail iOS application on a
 hosted build service. It is not an open-source project.
 
 All rights reserved. See [LICENSE.txt](LICENSE.txt). No right to use,
