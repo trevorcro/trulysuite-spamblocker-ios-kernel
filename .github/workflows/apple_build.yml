@@ -24,10 +24,12 @@
 #
 # Makes, as asked:
 #   - mac_direct: the Mac download for trulysuite.com: not sandboxed
-#     (Direct.entitlements), Developer ID signed, notarized and stapled,
-#     zipped (TrulySuite-<name>-macOS.zip).
+#     (Direct.entitlements), Developer ID signed, notarized and stapled, as
+#     TrulySuite-<name>-macOS.dmg (the main download), .zip and, with the
+#     Developer ID Installer certificate, .pkg (2026-12-20).
 #   - mac_store: the Mac App Store build: sandboxed (Release.entitlements),
-#     an installer .pkg, uploaded to App Store Connect when upload is on.
+#     an installer .pkg, uploaded to App Store Connect only when mac_upload
+#     is on (never by default, 2026-12-21).
 #   - iphone: the iPhone/iPad build (TrulySuite-<name>-iOS.ipa), uploaded
 #     to App Store Connect (and so TestFlight) when upload is on; and an ad
 #     hoc .ipa (registered iPhones) PUBLISHED on trulysuite.com with its
@@ -68,7 +70,14 @@ on:
         default: true
       # An upload is a deploy: only when the user asks.
       upload:
-        description: Upload the store builds to App Store Connect
+        description: Upload the iPhone store build to App Store Connect
+        type: boolean
+        default: false
+      # The Mac App Store .pkg has its own switch (2026-12-21): TestFlight is
+      # the iPhone's default, but a Mac App Store upload is only when the
+      # user asks (apple_build.ps1 -MacUpload).
+      mac_upload:
+        description: Upload the Mac App Store build to App Store Connect
         type: boolean
         default: false
       # Build number = this + the repo's run number. A kernel repo
@@ -188,22 +197,48 @@ jobs:
 
       # The one saved Apple Development certificate, as the iPhone job
       # (2026-12-20): Xcode signs with it and makes no new one (Apple's limit).
-      - name: Saved development certificate
+      - name: Saved certificates
         env:
           P12: ${{ secrets.IOS_DEV_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_DEV_P12_PASSWORD }}
+          DEVID: ${{ secrets.MAC_DEVID_P12_BASE64 }}
+          DEVID_PASSWORD: ${{ secrets.MAC_DEVID_P12_PASSWORD }}
+          INSTALLER: ${{ secrets.MAC_INSTALLER_P12_BASE64 }}
+          INSTALLER_PASSWORD: ${{ secrets.MAC_INSTALLER_P12_PASSWORD }}
         run: |
-          if [ -z "$P12" ]; then echo "No IOS_DEV_P12_BASE64 secret: Xcode makes its own."; exit 0; fi
           KC="$RUNNER_TEMP/truly.keychain-db"
           KCP=$(openssl rand -hex 16)
-          echo "$P12" | base64 --decode > "$RUNNER_TEMP/dev.p12"
           security create-keychain -p "$KCP" "$KC"
           security set-keychain-settings -lut 21600 "$KC"
           security unlock-keychain -p "$KCP" "$KC"
-          security import "$RUNNER_TEMP/dev.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          if [ -n "$P12" ]; then
+            echo "$P12" | base64 --decode > "$RUNNER_TEMP/dev.p12"
+            security import "$RUNNER_TEMP/dev.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          else
+            echo "No IOS_DEV_P12_BASE64 secret: Xcode makes its own."
+          fi
+          # The Developer ID Application certificate (2026-12-20): only the
+          # Account Holder can make one, so it is made once at
+          # developer.apple.com and sent by apple_build.ps1
+          # (tools/apple/asc_devid_cert.py); cloud signing cannot make it.
+          if [ -n "$DEVID" ]; then
+            echo "$DEVID" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+            security import "$RUNNER_TEMP/devid.p12" -P "$DEVID_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          else
+            echo "No MAC_DEVID_P12_BASE64 secret: the download cannot be signed."
+          fi
+          # The Developer ID Installer certificate signs the .pkg download
+          # (2026-12-20); without it the .pkg is left out.
+          if [ -n "$INSTALLER" ]; then
+            echo "$INSTALLER" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+            security import "$RUNNER_TEMP/installer.p12" -P "$INSTALLER_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          else
+            echo "No MAC_INSTALLER_P12_BASE64 secret: no .pkg download."
+          fi
           security set-key-partition-list -S apple-tool:,apple: -k "$KCP" "$KC" > /dev/null
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          rm -f "$RUNNER_TEMP/dev.p12"
+          rm -f "$RUNNER_TEMP/dev.p12" "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/installer.p12"
+          security find-identity -v -p codesigning "$KC" | sed -E 's/[0-9A-F]{40}/<id>/'
 
       # Writes Generated.xcconfig (version, build number, a kernel build's
       # obfuscation) and the Podfile, whose platform is set to macOS 12.
@@ -211,6 +246,9 @@ jobs:
         run: |
           flutter build macos --config-only --release --no-tree-shake-icons $TRULY_OBFUSCATE \
             --build-number=$BUILD_NUMBER || true
+          # zstandard_macos's pod (Camera, CocoaPods) wants zstandard_native
+          # by that name, as the iPhone's (2026-12-21).
+          bash "$GITHUB_WORKSPACE/.github/scripts/link_zstd.sh"
           if [ -f macos/Podfile ]; then
             sed -i '' "s/^platform :osx.*/platform :osx, '12.0'/" macos/Podfile
             (cd macos && pod install --repo-update)
@@ -252,7 +290,8 @@ jobs:
           <plist version="1.0"><dict>
             <key>method</key><string>developer-id</string>
             <key>teamID</key><string>$TEAM</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Developer ID Application</string>
           </dict></plist>
           EOF
           xcodebuild -exportArchive -archivePath build/direct.xcarchive \
@@ -267,6 +306,44 @@ jobs:
           xcrun stapler staple "$APP"
           mkdir -p "$GITHUB_WORKSPACE/out"
           ditto -c -k --keepParent "$APP" "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.zip"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      # The download in three forms (the user, 2026-12-20: "make the mac
+      # download a dmg and zip and pkg - dmg should be the primary
+      # download"): the .zip above; a disk image (the app beside a link to
+      # Applications, to drag onto it), signed with the Developer ID
+      # Application certificate, notarized and stapled; and, when the
+      # Developer ID Installer certificate is there, an installer .pkg
+      # putting the app in /Applications, signed, notarized and stapled.
+      - name: Disk image and installer (download)
+        if: ${{ inputs.mac_direct }}
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          NAME: ${{ inputs.name }}
+        run: |
+          OUT="$GITHUB_WORKSPACE/out"
+          VOL=$(basename "$APP" .app)
+          STAGE="$RUNNER_TEMP/dmg"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+          ditto "$APP" "$STAGE/$(basename "$APP")"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="$OUT/TrulySuite-$NAME-macOS.dmg"
+          hdiutil create -volname "$VOL" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          codesign --force --sign "Developer ID Application" --timestamp "$DMG"
+          xcrun notarytool submit "$DMG" --wait \
+            --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+          xcrun stapler staple "$DMG"
+          if security find-identity -v | grep -q "Developer ID Installer"; then
+            PKG="$OUT/TrulySuite-$NAME-macOS.pkg"
+            productbuild --component "$APP" /Applications \
+              --sign "Developer ID Installer" --timestamp "$PKG"
+            xcrun notarytool submit "$PKG" --wait \
+              --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+            xcrun stapler staple "$PKG"
+          else
+            echo "No Developer ID Installer certificate: no .pkg (asc_devid_cert.py --installer)."
+          fi
+          ls -l "$OUT"
 
       # The notarized download published on trulysuite.com (2026-12-20, as
       # every GitHub build since 2026-12-18, build rule 16): upload_build.sh,
@@ -284,7 +361,12 @@ jobs:
           BUILD_PUBLISH: ${{ inputs.publish }}
         run: |
           PUB="$RUNNER_TEMP/publish-mac"; rm -rf "$PUB"; mkdir -p "$PUB"
-          cp "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.zip" "$PUB/"
+          # The .dmg (the main download), the .zip and, when made, the .pkg.
+          for f in dmg zip pkg; do
+            if [ -f "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.$f" ]; then
+              cp "$GITHUB_WORKSPACE/out/TrulySuite-$NAME-macOS.$f" "$PUB/"
+            fi
+          done
           bash "$GITHUB_WORKSPACE/.github/scripts/upload_build.sh" "$PUB" "$SHORT" macos "${{ github.run_id }}" "$BUILD_NUMBER"
 
       # ------------------------------------------- the Mac App Store
@@ -311,7 +393,7 @@ jobs:
           TEAM: ${{ secrets.IOS_TEAM_ID }}
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ISSUER: ${{ secrets.ASC_ISSUER_ID }}
-          UPLOAD: ${{ inputs.upload }}
+          UPLOAD: ${{ inputs.mac_upload }}
           NAME: ${{ inputs.name }}
         run: |
           DEST=export; [ "$UPLOAD" = "true" ] && DEST=upload
